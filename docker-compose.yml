@@ -1,0 +1,139 @@
+version: '3.8'
+x-common-variables: &common-variables
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: ${POSTGRES_PORT}
+
+services:
+  # *************** POSTGRESQL DATABASE ***************
+  postgres:
+    image: postgres:13
+    env_file:
+      - .env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - postgres_warehouse_data:/var/lib/postgresql/warehouse_data
+      - ./scripts/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      retries: 5
+      start_period: 10s
+      timeout: 10s
+
+  # *************** APACHE AIRFLOW ***************
+  airflow-webserver:
+    image: apache/airflow:2.7.2
+    user: "${AIRFLOW_UID}:${AIRFLOW_GID}"
+    env_file:
+      - .env
+    environment:
+      <<: *common-variables
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:${POSTGRES_PORT}/${AIRFLOW_DB}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__WEBSERVER__RBAC: 'true'
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD_CMD: "echo airflow"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./storage:/opt/airflow/storage
+    ports:
+      - "8080:8080"
+    command: webserver
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    image: apache/airflow:2.7.2
+    user: "${AIRFLOW_UID}:${AIRFLOW_GID}"
+    env_file:
+      - .env
+    environment:
+      <<: *common-variables
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:${POSTGRES_PORT}/${AIRFLOW_DB}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./storage:/opt/airflow/storage
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      - postgres
+      - airflow-init
+
+  airflow-init:
+    image: apache/airflow:2.7.2
+    env_file:
+      - .env
+    environment:
+      <<: *common-variables
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD_CMD: "echo airflow"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:${POSTGRES_PORT}/${AIRFLOW_DB}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+    command: version
+    user: "0:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # *************** FASTAPI BACKEND ***************
+  backend:
+    build: ./backend
+    env_file:
+      - .env
+    environment:
+      <<: *common-variables
+      WAREHOUSE_DB: ${WAREHOUSE_DB}
+    volumes:
+      - ./backend:/app
+      - ./storage:/app/storage
+    ports:
+      - "${BACKEND_PORT}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # This command allows for live reloading during development
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # *************** DBT HELPER SERVICE ***************
+  dbt-service:
+    build: ./dbt
+    env_file:
+      - .env
+    environment:
+      <<: *common-variables
+      WAREHOUSE_DB: ${WAREHOUSE_DB}
+    volumes:
+      - ./dbt:/usr/app/dbt
+      - ./storage:/usr/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # This service doesn't need to stay running, it's for executing commands.
+    # We override the command to just sleep so the container stays up.
+    command: ["sleep", "infinity"]
+
+# *************** VOLUMES ***************
+volumes:
+  postgres_data:
+  postgres_warehouse_data:
+  airflow_logs:
